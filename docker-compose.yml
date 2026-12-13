@@ -3,22 +3,59 @@ services:
     build:
       context: ./apps/cpp-demo-service
       dockerfile: Dockerfile
-    image: sentinelx-cpp-service:dev
     container_name: sentinelx-cpp
     ports:
       - "8080:8080"
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: sentinelx-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sentinelx}
+      POSTGRES_USER: ${POSTGRES_USER:-sentinelx}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinelx_dev_password}
+    volumes:
+      - sentinelx-postgres-data:/var/lib/postgresql/data
+      - ./database/schema:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sentinelx} -d ${POSTGRES_DB:-sentinelx}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
 
   sentinelx-api:
     build:
       context: ./api
       dockerfile: Dockerfile
-    image: sentinelx-api:dev
     container_name: sentinelx-api
     ports:
       - "8000:8000"
     environment:
       CPP_SERVICE_URL: http://cpp-demo-service:8080
+      PROMETHEUS_URL: http://prometheus:9090
+      DATABASE_URL: "postgresql+psycopg://${POSTGRES_USER:-sentinelx}:${POSTGRES_PASSWORD:-sentinelx_dev_password}@postgres:5432/${POSTGRES_DB:-sentinelx}"
+    depends_on:
+      cpp-demo-service:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+      prometheus:
+        condition: service_started
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: sentinelx-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
     depends_on:
       - cpp-demo-service
     restart: unless-stopped
+volumes:
+  sentinelx-postgres-data:
