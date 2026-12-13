@@ -1,0 +1,24 @@
+services:
+  cpp-demo-service:
+    build:
+      context: ./apps/cpp-demo-service
+      dockerfile: Dockerfile
+    image: sentinelx-cpp-service:dev
+    container_name: sentinelx-cpp
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+
+  sentinelx-api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    image: sentinelx-api:dev
+    container_name: sentinelx-api
+    ports:
+      - "8000:8000"
+    environment:
+      CPP_SERVICE_URL: http://cpp-demo-service:8080
+    depends_on:
+      - cpp-demo-service
+    restart: unless-stopped
