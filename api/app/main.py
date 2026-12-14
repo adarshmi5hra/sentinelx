@@ -441,6 +441,7 @@ def get_prediction_mae(
 
     results = (
         db.query(
+            Prediction.model,
             Prediction.horizon,
             func.avg(Prediction.absolute_error),
             func.count(Prediction.id),
@@ -450,19 +451,27 @@ def get_prediction_mae(
             Prediction.actual_value.isnot(None),
             Prediction.absolute_error.isnot(None),
         )
-        .group_by(Prediction.horizon)
+        .group_by(
+            Prediction.model,
+            Prediction.horizon,
+        )
+        .order_by(
+            Prediction.model,
+            Prediction.horizon,
+        )
         .all()
     )
 
     return {
         "service": service.name,
         "metric": PREDICTION_METRIC,
-        "mae_by_horizon": [
+        "mae_by_model_and_horizon": [
             {
+                "model": model,
                 "horizon": horizon,
                 "mae": float(mae),
                 "evaluated_predictions": count,
             }
-            for horizon, mae, count in results
+            for model, horizon, mae, count in results
         ],
     }

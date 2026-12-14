@@ -3,4 +3,5 @@ uvicorn[standard]
 httpx
 pydantic
 sqlalchemy
+prophet==1.2.1
 psycopg[binary]

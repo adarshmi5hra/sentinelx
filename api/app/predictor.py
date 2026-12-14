@@ -3,7 +3,7 @@ import asyncio
 import logging
 import statistics
 from datetime import datetime, timedelta, timezone
-
+from prophet import Prophet
 from app.database import SessionLocal
 from app.models import Metric, Prediction, Service
 
@@ -18,13 +18,15 @@ PREDICTION_METRIC = "sentinelx_http_requests_per_second"
 
 # Maximum distance allowed between target time and observed samples.
 SAMPLE_TOLERANCE_SECONDS = 30
+MAX_RATE_INTERVAL_SECONDS = 30
+PROPHET_MIN_OBSERVATIONS = 60
+PROPHET_MAX_OBSERVATIONS = 500
 
-
-def calculate_request_rates(
+def calculate_request_rate_points(
     db,
     service_id: int,
-) -> list[float]:
-    """Convert cumulative HTTP counter samples into request rates."""
+) -> list[tuple[datetime, float]]:
+    """Convert cumulative counter samples into timestamped request rates."""
 
     rows = (
         db.query(Metric.timestamp, Metric.value)
@@ -33,12 +35,13 @@ def calculate_request_rates(
             Metric.metric == COUNTER_METRIC,
         )
         .order_by(Metric.timestamp.desc())
-        .limit(61)
+        .limit(PROPHET_MAX_OBSERVATIONS + 1)
         .all()
     )
 
     rows.reverse()
-    rates = []
+    rate_points = []
+
 
     for previous, current in zip(rows, rows[1:]):
         previous_time, previous_value = previous
@@ -47,43 +50,191 @@ def calculate_request_rates(
         elapsed = (current_time - previous_time).total_seconds()
         delta = current_value - previous_value
 
-        if elapsed <= 0 or delta < 0:
+        if (
+            elapsed <= 0
+            or elapsed > MAX_RATE_INTERVAL_SECONDS
+            or delta < 0
+        ):
             continue
 
-        rates.append(delta / elapsed)
+        rate_points.append((current_time, delta / elapsed))
 
-    return rates
+    return rate_points
+
+def calculate_request_rates(
+    db,
+    service_id: int,
+) -> list[float]:
+    """Return request rates without timestamps for compatibility."""
+
+    return [
+        rate
+        for _, rate in calculate_request_rate_points(db, service_id)
+    ]
+
+
+def calculate_linear_trend_forecast(
+    rate_points: list[tuple[datetime, float]],
+    horizon_minutes: int,
+) -> float:
+    """Forecast request rate using timestamp-aware linear regression."""
+
+    recent_points = rate_points[-12:]
+
+    if len(recent_points) < 5:
+        raise ValueError("At least 5 observations are required")
+
+    first_time = recent_points[0][0]
+
+    # Express timestamps as elapsed minutes from the first observation.
+    x_values = [
+        (timestamp - first_time).total_seconds() / 60.0
+        for timestamp, _ in recent_points
+    ]
+    y_values = [rate for _, rate in recent_points]
+
+    x_mean = statistics.mean(x_values)
+    y_mean = statistics.mean(y_values)
+
+    denominator = sum(
+        (x - x_mean) ** 2 for x in x_values
+    )
+
+    if denominator == 0:
+        return max(0.0, y_mean)
+
+    slope = sum(
+        (x - x_mean) * (y - y_mean)
+        for x, y in zip(x_values, y_values)
+    ) / denominator
+
+    latest_x = x_values[-1]
+    future_x = latest_x + horizon_minutes
+
+    forecast = y_mean + slope * (future_x - x_mean)
+
+    return max(0.0, forecast)
+
+
+
+def calculate_prophet_forecasts(
+    rate_points: list[tuple[datetime, float]],
+) -> dict[str, float]:
+    """Train Prophet once and forecast all configured horizons."""
+
+    if len(rate_points) < PROPHET_MIN_OBSERVATIONS:
+        raise ValueError(
+            f"Prophet requires at least "
+            f"{PROPHET_MIN_OBSERVATIONS} observations"
+        )
+
+    recent_points = rate_points[-PROPHET_MAX_OBSERVATIONS:]
+
+    import pandas as pd
+
+    training_data = pd.DataFrame(
+        [
+            {
+                "ds": timestamp.replace(tzinfo=None),
+                "y": rate,
+            }
+            for timestamp, rate in recent_points
+        ]
+    )
+
+    model = Prophet(
+        daily_seasonality=False,
+        weekly_seasonality=False,
+        yearly_seasonality=False,
+        changepoint_prior_scale=0.05,
+    )
+
+    model.fit(training_data)
+
+    last_timestamp = training_data["ds"].max()
+
+    future = pd.DataFrame(
+        {
+            "ds": [
+                last_timestamp + timedelta(minutes=int(horizon[:-1]))
+                for horizon in HORIZONS
+            ]
+        }
+    )
+
+    forecast = model.predict(future)
+
+    return {
+        horizon: max(0.0, float(value))
+        for horizon, value in zip(HORIZONS, forecast["yhat"])
+    }
+
 
 
 def generate_predictions(db, service: Service) -> int:
-    rates = calculate_request_rates(db, service.id)
+    rate_points = calculate_request_rate_points(db, service.id)
 
-    if len(rates) < 5:
+    if len(rate_points) < 5:
         logger.info(
             "Insufficient request-rate history for %s",
             service.name,
         )
         return 0
 
-    forecast = statistics.mean(rates[-12:])
+    rates = [rate for _, rate in rate_points]
     created_at = datetime.now(timezone.utc)
+
+    # Train Prophet once per service per prediction cycle.
+    prophet_forecasts = {}
+
+    if len(rate_points) >= PROPHET_MIN_OBSERVATIONS:
+        try:
+            prophet_forecasts = calculate_prophet_forecasts(
+                rate_points
+            )
+        except Exception:
+            logger.exception(
+                "Prophet forecasting failed for %s",
+                service.name,
+            )
+
+    total_predictions = 0
 
     for horizon in HORIZONS:
         minutes = int(horizon[:-1])
 
-        prediction = Prediction(
-            service_id=service.id,
-            metric=PREDICTION_METRIC,
-            horizon=horizon,
-            predicted_value=forecast,
-            model="rolling_mean_v1",
-            created_at=created_at,
-            target_at=created_at + timedelta(minutes=minutes),
+        rolling_forecast = statistics.mean(rates[-12:])
+
+        trend_forecast = calculate_linear_trend_forecast(
+            rate_points,
+            minutes,
         )
 
-        db.add(prediction)
+        models = [
+            ("rolling_mean_v1", rolling_forecast),
+            ("linear_trend_v1", trend_forecast),
+        ]
 
-    return len(HORIZONS)
+        if horizon in prophet_forecasts:
+            models.append(
+                ("prophet_v1", prophet_forecasts[horizon])
+            )
+
+        for model_name, forecast in models:
+            prediction = Prediction(
+                service_id=service.id,
+                metric=PREDICTION_METRIC,
+                horizon=horizon,
+                predicted_value=forecast,
+                model=model_name,
+                created_at=created_at,
+                target_at=created_at + timedelta(minutes=minutes),
+            )
+
+            db.add(prediction)
+            total_predictions += 1
+
+    return total_predictions
 
 
 def calculate_actual_rate(
