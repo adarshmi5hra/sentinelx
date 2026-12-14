@@ -1,5 +1,12 @@
+from sqlalchemy import func
 from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel
+from app.predictor import (
+    run_prediction_loop,
+    run_evaluation_loop,
+    PREDICTION_METRIC,
+)
+from app.models import Prediction
 from sqlalchemy.orm import Session
 import httpx
 from datetime import datetime, timezone
@@ -18,12 +25,25 @@ from app.models import (
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     collector_task = asyncio.create_task(collect_metrics())
+    prediction_task = asyncio.create_task(run_prediction_loop())
+    evaluation_task = asyncio.create_task(run_evaluation_loop())
+
     yield
-    collector_task.cancel()
-    try:
-        await collector_task
-    except asyncio.CancelledError:
-        pass
+
+    tasks = [
+        collector_task,
+        prediction_task,
+        evaluation_task,
+    ]
+
+    for task in tasks:
+        task.cancel()
+
+    for task in tasks:
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 app = FastAPI(
     title="SentinelX API",
@@ -366,4 +386,83 @@ def resolve_incident(
         "incident_id": incident.id,
         "status": incident.status,
         "resolved_at": incident.resolved_at,
+    }
+
+@app.get("/predictions/{service_name}")
+def get_predictions(
+    service_name: str,
+    db: Session = Depends(get_db),
+):
+    service = db.query(Service).filter(
+        Service.name == service_name
+    ).first()
+
+    if service is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Service not found",
+        )
+
+    predictions = (
+        db.query(Prediction)
+        .filter(Prediction.service_id == service.id)
+        .order_by(Prediction.created_at.desc())
+        .limit(30)
+        .all()
+    )
+
+    return [
+        {
+            "service": service.name,
+            "metric": item.metric,
+            "horizon": item.horizon,
+            "predicted_value": item.predicted_value,
+            "model": item.model,
+            "created_at": item.created_at,
+        }
+        for item in predictions
+    ]
+
+
+@app.get("/predictions/{service_name}/mae")
+def get_prediction_mae(
+    service_name: str,
+    db: Session = Depends(get_db),
+):
+    service = db.query(Service).filter(
+        Service.name == service_name
+    ).first()
+
+    if service is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Service not found",
+        )
+
+    results = (
+        db.query(
+            Prediction.horizon,
+            func.avg(Prediction.absolute_error),
+            func.count(Prediction.id),
+        )
+        .filter(
+            Prediction.service_id == service.id,
+            Prediction.actual_value.isnot(None),
+            Prediction.absolute_error.isnot(None),
+        )
+        .group_by(Prediction.horizon)
+        .all()
+    )
+
+    return {
+        "service": service.name,
+        "metric": PREDICTION_METRIC,
+        "mae_by_horizon": [
+            {
+                "horizon": horizon,
+                "mae": float(mae),
+                "evaluated_predictions": count,
+            }
+            for horizon, mae, count in results
+        ],
     }

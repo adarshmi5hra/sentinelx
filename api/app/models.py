@@ -92,3 +92,28 @@ class IncidentEvent(Base):
         DateTime(timezone=True),
         server_default=func.now()
     )
+class Prediction(Base):
+    __tablename__ = "predictions"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+
+    service_id = Column(
+        BigInteger,
+        ForeignKey("services.id"),
+        nullable=True
+    )
+
+    metric = Column(String(150), nullable=False)
+    horizon = Column(String(30), nullable=False)
+    predicted_value = Column(Float, nullable=False)
+    model = Column(String(100), nullable=True)
+
+    created_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now()
+    )
+
+    target_at = Column(DateTime(timezone=True), nullable=True)
+    actual_value = Column(Float, nullable=True)
+    absolute_error = Column(Float, nullable=True)
+    evaluated_at = Column(DateTime(timezone=True), nullable=True)
