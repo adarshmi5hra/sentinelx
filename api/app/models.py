@@ -1,7 +1,9 @@
 from datetime import datetime
-
+from sqlalchemy import Text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy import BigInteger, Column, DateTime, String, func
-
+from sqlalchemy import Text
+from sqlalchemy.dialects.postgresql import JSONB
 from app.database import Base
 
 from sqlalchemy import Float, ForeignKey
@@ -46,6 +48,46 @@ class Anomaly(Base):
     metric = Column(String(150), nullable=False)
     score = Column(Float, nullable=False)
     severity = Column(String(30), nullable=False)
+    timestamp = Column(
+        DateTime(timezone=True),
+        server_default=func.now()
+    )
+class Incident(Base):
+    __tablename__ = "incidents"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    service_id = Column(
+        BigInteger,
+        ForeignKey("services.id"),
+        nullable=True
+    )
+    severity = Column(String(30), nullable=False)
+    status = Column(
+        String(30),
+        server_default="OPEN"
+    )
+    probable_cause = Column(Text, nullable=True)
+    created_at = Column(
+        DateTime(timezone=True),
+        server_default=func.now()
+    )
+    resolved_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class IncidentEvent(Base):
+    __tablename__ = "incident_events"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    incident_id = Column(
+        BigInteger,
+        ForeignKey("incidents.id"),
+        nullable=True
+    )
+    event_type = Column(String(100), nullable=False)
+    evidence = Column(
+        JSONB,
+        server_default="{}"
+    )
     timestamp = Column(
         DateTime(timezone=True),
         server_default=func.now()

@@ -2,12 +2,18 @@ from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 import httpx
+from datetime import datetime, timezone
 import os
 import asyncio
 from contextlib import asynccontextmanager
 from app.collector import collect_metrics
 from app.database import get_db
-from app.models import Service, Anomaly
+from app.models import (
+    Service,
+    Anomaly,
+    Incident,
+    IncidentEvent,
+)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -172,4 +178,192 @@ def get_anomaly(
         "score": anomaly.score,
         "severity": anomaly.severity,
         "timestamp": anomaly.timestamp,
+    }
+
+
+@app.get("/incidents")
+def list_incidents(db: Session = Depends(get_db)):
+    results = (
+        db.query(Incident, Service.name)
+        .outerjoin(Service, Incident.service_id == Service.id)
+        .order_by(Incident.created_at.desc())
+        .all()
+    )
+
+    response = []
+
+    for incident, service_name in results:
+        events = (
+            db.query(IncidentEvent)
+            .filter(IncidentEvent.incident_id == incident.id)
+            .order_by(IncidentEvent.timestamp.asc())
+            .all()
+        )
+
+        response.append({
+            "id": incident.id,
+            "service_id": incident.service_id,
+            "service_name": service_name,
+            "severity": incident.severity,
+            "status": incident.status,
+            "probable_cause": incident.probable_cause,
+            "created_at": incident.created_at,
+            "resolved_at": incident.resolved_at,
+            "events": [
+                {
+                    "id": event.id,
+                    "event_type": event.event_type,
+                    "evidence": event.evidence,
+                    "timestamp": event.timestamp,
+                }
+                for event in events
+            ],
+        })
+
+    return response
+
+
+@app.get("/incidents/{incident_id}")
+def get_incident(
+    incident_id: int,
+    db: Session = Depends(get_db),
+):
+    result = (
+        db.query(Incident, Service.name)
+        .outerjoin(Service, Incident.service_id == Service.id)
+        .filter(Incident.id == incident_id)
+        .first()
+    )
+
+    if not result:
+        raise HTTPException(
+            status_code=404,
+            detail="Incident not found",
+        )
+
+    incident, service_name = result
+
+    events = (
+        db.query(IncidentEvent)
+        .filter(IncidentEvent.incident_id == incident.id)
+        .order_by(IncidentEvent.timestamp.asc())
+        .all()
+    )
+
+    return {
+        "id": incident.id,
+        "service_id": incident.service_id,
+        "service_name": service_name,
+        "severity": incident.severity,
+        "status": incident.status,
+        "probable_cause": incident.probable_cause,
+        "created_at": incident.created_at,
+        "resolved_at": incident.resolved_at,
+        "events": [
+            {
+                "id": event.id,
+                "event_type": event.event_type,
+                "evidence": event.evidence,
+                "timestamp": event.timestamp,
+            }
+            for event in events
+        ],
+    }
+
+
+@app.post("/incidents/{incident_id}/ack")
+def acknowledge_incident(
+    incident_id: int,
+    db: Session = Depends(get_db),
+):
+    incident = (
+        db.query(Incident)
+        .filter(Incident.id == incident_id)
+        .first()
+    )
+
+    if incident is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Incident not found",
+        )
+
+    if incident.status == "RESOLVED":
+        raise HTTPException(
+            status_code=409,
+            detail="Resolved incident cannot be acknowledged",
+        )
+
+    if incident.status == "ACKNOWLEDGED":
+        return {
+            "message": "Incident already acknowledged",
+            "incident_id": incident.id,
+            "status": incident.status,
+        }
+
+    incident.status = "ACKNOWLEDGED"
+
+    event = IncidentEvent(
+        incident_id=incident.id,
+        event_type="INCIDENT_ACKNOWLEDGED",
+        evidence={"status": "ACKNOWLEDGED"},
+    )
+
+    db.add(event)
+    db.commit()
+    db.refresh(incident)
+
+    return {
+        "message": "Incident acknowledged successfully",
+        "incident_id": incident.id,
+        "status": incident.status,
+    }
+
+
+@app.post("/incidents/{incident_id}/resolve")
+def resolve_incident(
+    incident_id: int,
+    db: Session = Depends(get_db),
+):
+    incident = (
+        db.query(Incident)
+        .filter(Incident.id == incident_id)
+        .first()
+    )
+
+    if incident is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Incident not found",
+        )
+
+    if incident.status == "RESOLVED":
+        return {
+            "message": "Incident already resolved",
+            "incident_id": incident.id,
+            "status": incident.status,
+        }
+
+    previous_status = incident.status
+    incident.status = "RESOLVED"
+    incident.resolved_at = datetime.now(timezone.utc)
+
+    event = IncidentEvent(
+        incident_id=incident.id,
+        event_type="INCIDENT_RESOLVED",
+        evidence={
+            "previous_status": previous_status,
+            "status": "RESOLVED",
+        },
+    )
+
+    db.add(event)
+    db.commit()
+    db.refresh(incident)
+
+    return {
+        "message": "Incident resolved successfully",
+        "incident_id": incident.id,
+        "status": incident.status,
+        "resolved_at": incident.resolved_at,
     }

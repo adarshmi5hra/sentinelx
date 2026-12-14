@@ -3,7 +3,7 @@ import asyncio
 import logging
 import os
 from datetime import datetime, timezone
-
+from app.correlator import correlate_anomaly
 import httpx
 
 from app.database import SessionLocal
@@ -74,27 +74,37 @@ def process_sample(db, service, metric_name, value, timestamp):
     )
 
     if confirmed:
-        anomaly = Anomaly(
-            service_id=service.id,
-            metric=metric_name,
-            score=score,
-            severity=severity,
-            timestamp=timestamp,
-        )
+    	anomaly = Anomaly(
+        	service_id=service.id,
+        	metric=metric_name,
+        	score=score,
+        	severity=severity,
+        	timestamp=timestamp,
+    	)
 
-        db.add(anomaly)
-        db.commit()
+    # Save anomaly first
+    	db.add(anomaly)
+    	db.commit()
+    	db.refresh(anomaly)
 
-        logger.warning(
-            "ANOMALY DETECTED: service=%s metric=%s "
-            "value=%s score=%.2f severity=%s",
-            service.name,
-            metric_name,
-            value,
-            score,
-            severity,
-        )
+    # Correlate anomaly with an existing or new incident
+    	incident = correlate_anomaly(db, anomaly)
 
+    	logger.warning(
+        	"ANOMALY DETECTED: service=%s metric=%s "
+        	"value=%s score=%.2f severity=%s",
+        	service.name,
+        	metric_name,
+        	value,
+        	score,
+        	severity,
+    	)
+
+    	logger.warning(
+        	"ANOMALY CORRELATED: anomaly_id=%s incident_id=%s",
+        	anomaly.id,
+        	incident.id,
+    	)
 
 async def collect_metrics():
     async with httpx.AsyncClient(timeout=10.0) as client:
